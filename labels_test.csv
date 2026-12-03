@@ -1,0 +1,4 @@
+video,start,end,label,note
+Demovid.mp4,0:00,0:10,distracted,behaviors the model never trains on (phone / twisting / hair)
+Demovid.mp4,0:28,0:33,distracted,lipstick (same behavior as training but later in time)
+Demovid.mp4,1:38,2:30,safe,normal driving later in the video

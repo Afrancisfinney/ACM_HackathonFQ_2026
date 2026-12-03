@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Driver Distraction Detector</title>
+<style>
+  body {
+    margin: 0; min-height: 100vh; font-family: system-ui, sans-serif;
+    background: #f3f4f6; color: #111; transition: background 0.3s, color 0.3s;
+    display: flex; flex-direction: column; align-items: center; padding: 24px; box-sizing: border-box;
+  }
+  body.safe { background: #1b7f3b; color: #fff; }
+  body.distracted { background: #c1121f; color: #fff; }
+  h1 { margin: 0 0 8px; }
+  #status { font-size: 1.3rem; font-weight: 700; margin: 16px 0; text-align: center; max-width: 720px; }
+  video { max-width: 100%; width: 560px; border-radius: 8px; background: #000; }
+  #timeline { position: relative; width: 560px; max-width: 100%; height: 22px; margin-top: 10px;
+    background: rgba(0,0,0,0.25); border-radius: 6px; overflow: hidden; display: none; cursor: pointer; }
+  .seg-bar { position: absolute; top: 0; bottom: 0; background: #ff4d5a; min-width: 2px; }
+  #playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; }
+  #list { margin-top: 16px; width: 560px; max-width: 100%; font-size: 0.95rem; }
+  #list h2 { font-size: 1.05rem; margin: 0 0 8px; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 10px; margin-bottom: 4px;
+    border-radius: 6px; background: rgba(0,0,0,0.25); cursor: pointer; }
+  .row:hover { background: rgba(0,0,0,0.4); }
+  #controls { margin: 4px 0 8px; font-size: 0.95rem; text-align: center; }
+  #controls input { vertical-align: middle; width: 200px; }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; font-weight: 600; }
+  .frame { display: flex; justify-content: space-between; gap: 12px; padding: 3px 8px; font-size: 0.85rem;
+    border-radius: 4px; margin-top: 2px; background: rgba(0,0,0,0.15); }
+  .frame.counted { background: rgba(0,0,0,0.4); font-weight: 600; }
+  canvas { display: none; }
+</style>
+</head>
+<body>
+  <h1>Driver Distraction Detector</h1>
+  <p>Upload a video. The whole video is scanned and every distracted moment is listed.</p>
+  <input type="file" id="file" accept="video/*" disabled>
+  <div id="status">Loading model...</div>
+  <div id="controls">
+    <label>Ignore distraction guesses below <b id="confVal">70</b>% confidence
+      <input type="range" id="conf" min="0" max="95" step="5" value="70"></label>
+  </div>
+  <video id="video" controls muted playsinline></video>
+  <div id="timeline"><div id="playhead"></div></div>
+  <div id="list"></div>
+  <canvas id="canvas" width="64" height="64"></canvas>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/ort.min.js"></script>
+<script>
+const SAMPLE_INTERVAL = 0.5;      // seconds between checked frames
+const MAX_FRAMES = 600;           // long videos get a wider interval so this isn't exceeded
+const BATCH = 32;                 // frames per model call
+const FLAG_RATIO = 0.8;           // 80% of frames distracted = whole video flagged
+const SIZE = 160;             // must match IMG_SIZE in train_colab.py
+const MEAN = [0.485, 0.456, 0.406];
+const STD = [0.229, 0.224, 0.225];
+const CLASS_NAMES = [
+  "Safe Driving", "Texting - Right", "Talking on phone - Right", "Texting - Left",
+  "Talking on phone - Left", "Operating radio", "Drinking", "Reaching behind",
+  "Not focused", "Talking to passenger"
+];
+
+const fileInput = document.getElementById("file");
+const statusEl = document.getElementById("status");
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+canvas.width = canvas.height = SIZE;
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+const listEl = document.getElementById("list");
+const timeline = document.getElementById("timeline");
+const playhead = document.getElementById("playhead");
+let session = null;
+let segments = [];
+let analyzing = false;
+let minConf = 70;                 // a frame only counts as distracted if the model is at least this sure
+let allResults = [], lastStep = 0, lastDuration = 0;
+const confSlider = document.getElementById("conf");
+const confVal = document.getElementById("confVal");
+const isBad = r => r.cls !== 0 && r.conf >= minConf;
+
+ort.env.wasm.numThreads = 1;   // GitHub Pages can't send the headers multi-threading needs
+
+async function loadModel() {
+  try {
+    session = await ort.InferenceSession.create("model.onnx");
+    statusEl.textContent = "Model ready. Choose a video.";
+    fileInput.disabled = false;
+  } catch (e) {
+    statusEl.textContent = "Could not load model.onnx: " + e.message;
+  }
+}
+
+const fmt = s => {
+  const m = Math.floor(s / 60);
+  return m + ":" + (s - m * 60).toFixed(1).padStart(4, "0");
+};
+
+function seekTo(time) {
+  return new Promise(resolve => {
+    video.addEventListener("seeked", resolve, { once: true });
+    video.currentTime = time;
+  });
+}
+
+// Shrinking 1080p straight to 64x64 aliases badly. Step down to 640x480 (the size of the
+// training photos) first, then to 64x64, to get closer to PIL's resize used in training.
+const mid = document.createElement("canvas");
+mid.width = 640; mid.height = 480;
+const midCtx = mid.getContext("2d");
+midCtx.imageSmoothingQuality = "high";
+ctx.imageSmoothingQuality = "high";
+
+function frameToTensorData() {
+  midCtx.drawImage(video, 0, 0, 640, 480);
+  ctx.drawImage(mid, 0, 0, SIZE, SIZE);
+  const px = ctx.getImageData(0, 0, SIZE, SIZE).data;
+  const out = new Float32Array(3 * SIZE * SIZE);
+  for (let i = 0; i < SIZE * SIZE; i++) {
+    for (let c = 0; c < 3; c++) {
+      out[c * SIZE * SIZE + i] = (px[i * 4 + c] / 255 - MEAN[c]) / STD[c];
+    }
+  }
+  return out;
+}
+
+async function classifyBatch(datas) {
+  const n = datas.length;
+  const flat = new Float32Array(n * 3 * SIZE * SIZE);
+  datas.forEach((d, i) => flat.set(d, i * 3 * SIZE * SIZE));
+  const logits = (await session.run({ input: new ort.Tensor("float32", flat, [n, 3, SIZE, SIZE]) })).logits.data;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const row = Array.from(logits.slice(i * 10, i * 10 + 10));
+    const max = Math.max(...row);
+    const exps = row.map(v => Math.exp(v - max));
+    const sum = exps.reduce((a, b) => a + b, 0);
+    const cls = exps.indexOf(Math.max(...exps));
+    out.push({ cls, conf: Math.max(...exps) / sum * 100, probs: exps.map(v => v / sum * 100) });
+  }
+  return out;
+}
+
+// Group consecutive distracted frames into moments with start/end times
+function buildSegments(results, step, duration) {
+  const segs = [];
+  let cur = null;
+  results.forEach(r => {
+    if (isBad(r)) {
+      if (!cur) cur = { start: Math.max(0, r.t - step / 2), counts: {}, confSum: 0, n: 0 };
+      cur.counts[r.cls] = (cur.counts[r.cls] || 0) + 1;
+      cur.confSum += r.conf; cur.n++;
+      cur.end = Math.min(duration, r.t + step / 2);
+    } else if (cur) { segs.push(cur); cur = null; }
+  });
+  if (cur) segs.push(cur);
+  return segs.map(s => {
+    const top = Object.keys(s.counts).sort((a, b) => s.counts[b] - s.counts[a])[0];
+    return { start: s.start, end: s.end, label: CLASS_NAMES[top], conf: s.confSum / s.n };
+  });
+}
+
+function render(duration) {
+  timeline.style.display = "block";
+  timeline.querySelectorAll(".seg-bar").forEach(e => e.remove());
+  segments.forEach(s => {
+    const b = document.createElement("div");
+    b.className = "seg-bar";
+    b.style.left = (s.start / duration * 100) + "%";
+    b.style.width = ((s.end - s.start) / duration * 100) + "%";
+    timeline.insertBefore(b, playhead);
+  });
+
+  listEl.innerHTML = `<h2>Distracted moments (${segments.length})</h2>`;
+  if (!segments.length) listEl.innerHTML += "<div>None found.</div>";
+  segments.forEach(s => {
+    const div = document.createElement("div");
+    div.className = "row";
+    div.innerHTML = `<span>${fmt(s.start)} - ${fmt(s.end)}</span><span>${s.label}</span><span>${s.conf.toFixed(0)}%</span>`;
+    div.onclick = () => { video.currentTime = s.start; video.play(); };
+    listEl.appendChild(div);
+  });
+
+  // Per-frame detail with the top two guesses, so close calls are visible
+  const det = document.createElement("details");
+  det.innerHTML = "<summary>Frame details (top 2 guesses)</summary>";
+  allResults.forEach(r => {
+    const order = r.probs.map((p, i) => i).sort((a, b) => r.probs[b] - r.probs[a]);
+    const [a, b] = order;
+    const d = document.createElement("div");
+    d.className = "frame" + (isBad(r) ? " counted" : "");
+    d.innerHTML = `<span>${fmt(r.t)}</span><span>${CLASS_NAMES[a]} ${r.probs[a].toFixed(0)}%, ${CLASS_NAMES[b]} ${r.probs[b].toFixed(0)}%</span>`;
+    det.appendChild(d);
+  });
+  listEl.appendChild(det);
+}
+
+// Recompute moments, status text and page color from the saved results (used after scanning and when the slider moves)
+function refresh() {
+  if (!allResults.length) return;
+  segments = buildSegments(allResults, lastStep, lastDuration);
+  render(lastDuration);
+  const bad = allResults.filter(isBad).length;
+  const unsure = allResults.filter(r => r.cls !== 0 && r.conf < minConf).length;
+  const ratio = bad / allResults.length;
+  const flagged = ratio >= FLAG_RATIO;
+  document.body.className = flagged ? "distracted" : "safe";
+  statusEl.textContent = (flagged ? "FLAGGED: DISTRACTED - " : "Not flagged - ") +
+    `${bad}/${allResults.length} frames distracted (${(ratio * 100).toFixed(0)}%), ${segments.length} moment(s)` +
+    (unsure ? ` - ${unsure} low-confidence frame(s) ignored` : "");
+}
+
+confSlider.addEventListener("input", () => {
+  minConf = +confSlider.value;
+  confVal.textContent = minConf;
+  if (!analyzing) refresh();
+});
+
+async function analyze() {
+  analyzing = true;
+  document.body.className = "";
+  listEl.innerHTML = "";
+  timeline.style.display = "none";
+  segments = [];
+  allResults = [];
+
+  await new Promise(r => video.readyState >= 1 ? r() : video.addEventListener("loadedmetadata", r, { once: true }));
+  const duration = video.duration;
+  const step = Math.max(SAMPLE_INTERVAL, duration / MAX_FRAMES);
+  const n = Math.max(1, Math.floor(duration / step));
+  const results = [];
+
+  for (let start = 0; start < n; start += BATCH) {
+    const datas = [], times = [];
+    for (let i = start; i < Math.min(start + BATCH, n); i++) {
+      const t = Math.min(duration - 0.05, i * step + step / 2);
+      await seekTo(Math.max(0, t));
+      datas.push(frameToTensorData());
+      times.push(t);
+    }
+    const preds = await classifyBatch(datas);
+    preds.forEach((p, i) => results.push({ t: times[i], ...p }));
+    statusEl.textContent = `Analyzing... ${results.length}/${n} frames`;
+  }
+
+  allResults = results; lastStep = step; lastDuration = duration;
+  analyzing = false;
+  refresh();
+  video.currentTime = 0;
+}
+
+// While the video plays, the page is red whenever the current moment is a distracted one
+video.addEventListener("timeupdate", () => {
+  if (analyzing || !segments.length && !timeline.style.display) return;
+  const t = video.currentTime;
+  playhead.style.left = (t / video.duration * 100) + "%";
+  if (video.paused && t === 0) return;
+  const inside = segments.some(s => t >= s.start && t <= s.end);
+  document.body.className = inside ? "distracted" : "safe";
+});
+
+timeline.addEventListener("click", e => {
+  const rect = timeline.getBoundingClientRect();
+  video.currentTime = (e.clientX - rect.left) / rect.width * video.duration;
+});
+
+fileInput.addEventListener("change", () => {
+  const f = fileInput.files[0];
+  if (!f) return;
+  video.src = URL.createObjectURL(f);
+  analyze().catch(e => { analyzing = false; statusEl.textContent = "Error: " + e.message; });
+});
+
+loadModel();
+</script>
+</body>
+</html>
